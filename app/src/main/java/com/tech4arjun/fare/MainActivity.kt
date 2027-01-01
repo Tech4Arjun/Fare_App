@@ -28,7 +28,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
@@ -46,7 +45,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.osmdroid.config.Configuration
 import org.osmdroid.events.MapEventsReceiver
-import org.osmdroid.tileprovider.tilesource.XYTileSource
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.CustomZoomButtonsController
@@ -56,14 +55,13 @@ import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
 import java.net.HttpURLConnection
 import java.net.URL
-import kotlin.math.roundToInt
+import kotlin.math.*
 
 // Professional Ride-Hailing Color System (Obsidian Navy + Electric Emerald + Signal Coral)
-private val BrandObsidian = Color(0xFF0F172A)      // Primary Dark Surface / CTA
-private val BrandSlate = Color(0xFF1E293B)         // Secondary Dark Accent
-private val PickupEmerald = Color(0xFF10B981)      // Live GPS / Pickup Pin
-private val DropCoral = Color(0xFFEF4444)          // Destination Pin
-private val SurgeAmber = Color(0xFFF59E0B)         // Highlight / Surge / Bike Accent
+private val BrandObsidian = Color(0xFF0F172A)
+private val PickupEmerald = Color(0xFF10B981)
+private val DropCoral = Color(0xFFEF4444)
+private val SurgeAmber = Color(0xFFF59E0B)
 private val SurfaceCard = Color(0xFFFFFFFF)
 private val SurfaceMuted = Color(0xFFF1F5F9)
 private val TextPrimary = Color(0xFF0F172A)
@@ -83,21 +81,11 @@ private val RideAppColorScheme = lightColorScheme(
     outline = BorderSubtle
 )
 
-// Clean, modern Carto Voyager map tiles (replaces cluttered default OSM tiles)
-private val VoyagerTileSource = XYTileSource(
-    "CartoVoyager",
-    0, 19, 256, ".png",
-    arrayOf(
-        "https://a.basemaps.cartocdn.com/rastertiles/voyager/",
-        "https://b.basemaps.cartocdn.com/rastertiles/voyager/",
-        "https://c.basemaps.cartocdn.com/rastertiles/voyager/"
-    )
-)
-
 data class RouteInfo(
     val km: Double,
     val durationMin: Int,
-    val points: List<GeoPoint>
+    val points: List<GeoPoint>,
+    val isEstimated: Boolean = false
 )
 
 class MainActivity : ComponentActivity() {
@@ -117,7 +105,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** Fetches road distance, ETA, and route geometry from OSRM. */
+/** Fetches road distance, ETA, and route geometry from OSRM (no API key). */
 suspend fun fetchRoute(a: GeoPoint, b: GeoPoint): RouteInfo? =
     withContext(Dispatchers.IO) {
         try {
@@ -126,6 +114,7 @@ suspend fun fetchRoute(a: GeoPoint, b: GeoPoint): RouteInfo? =
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 10000
                 readTimeout = 10000
+                setRequestProperty("User-Agent", "FareApp/1.0 (com.tech4arjun.fare)")
             }
             val json = JSONObject(conn.inputStream.bufferedReader().readText())
             val route = json.getJSONArray("routes").getJSONObject(0)
@@ -136,14 +125,28 @@ suspend fun fetchRoute(a: GeoPoint, b: GeoPoint): RouteInfo? =
                 val c = coords.getJSONArray(it)
                 GeoPoint(c.getDouble(1), c.getDouble(0))
             }
-            RouteInfo(km, durationMin, pts)
+            RouteInfo(km, durationMin, pts, isEstimated = false)
         } catch (_: Exception) {
             null
         }
     }
 
+private fun haversineKm(a: GeoPoint, b: GeoPoint): Double {
+    val r = 6371.0
+    val dLat = Math.toRadians(b.latitude - a.latitude)
+    val dLon = Math.toRadians(b.longitude - a.longitude)
+    val lat1 = Math.toRadians(a.latitude)
+    val lat2 = Math.toRadians(b.latitude)
+    val h = sin(dLat / 2).pow(2) + cos(lat1) * cos(lat2) * sin(dLon / 2).pow(2)
+    return 2 * r * asin(sqrt(h))
+}
+
 /** Creates sleek Uber/Ola-style circular map pins with white halo and center dot. */
-private fun createPinDrawable(context: Context, fillColor: Int, isLiveDot: Boolean = false): BitmapDrawable {
+private fun createPinDrawable(
+    context: Context,
+    fillColor: Int,
+    isLiveDot: Boolean = false
+): BitmapDrawable {
     val size = if (isLiveDot) 54 else 64
     val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
@@ -152,22 +155,18 @@ private fun createPinDrawable(context: Context, fillColor: Int, isLiveDot: Boole
     val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     if (isLiveDot) {
-        // Translucent accuracy pulse ring
         paint.color = fillColor
         paint.alpha = 55
         canvas.drawCircle(cx, cy, size * 0.48f, paint)
         paint.alpha = 255
     }
 
-    // Outer white border
     paint.color = android.graphics.Color.WHITE
     canvas.drawCircle(cx, cy, size * 0.34f, paint)
 
-    // Colored core
     paint.color = fillColor
     canvas.drawCircle(cx, cy, size * 0.25f, paint)
 
-    // Inner white dot
     paint.color = android.graphics.Color.WHITE
     canvas.drawCircle(cx, cy, size * 0.09f, paint)
 
@@ -204,27 +203,31 @@ fun RideFareScreen() {
     fun calculateRouteBetween(start: GeoPoint, end: GeoPoint) {
         scope.launch {
             isFetchingRoute = true
-            statusText = "Finding best route..."
+            statusText = "Calculating distance & fare..."
             val result = fetchRoute(start, end)
             isFetchingRoute = false
+
             if (result != null) {
                 routeKm = result.km
                 etaMin = result.durationMin
                 routePoints = result.points
                 statusText = "${"%.2f".format(result.km)} km • ~${result.durationMin} min ride"
-                // Auto-zoom camera to fit both Pickup & Drop cleanly
-                mapRef?.post {
-                    val box = BoundingBox.fromGeoPointsSafe(listOf(start, end))
-                    mapRef?.zoomToBoundingBox(box.increaseByScale(1.45f), true)
-                }
             } else {
+                val estKm = (haversineKm(start, end) * 1.25).coerceAtLeast(0.1)
+                routeKm = estKm
+                etaMin = (estKm / 25.0 * 60.0).roundToInt().coerceAtLeast(1)
                 routePoints = listOf(start, end)
-                statusText = "Offline route • Enter distance manually below"
+                statusText = "Est. ${"%.2f".format(estKm)} km • ~${etaMin} min (offline)"
+            }
+
+            mapRef?.post {
+                val box = BoundingBox.fromGeoPointsSafe(listOf(start, end))
+                mapRef?.zoomToBoundingBox(box.increaseByScale(1.45f), true)
             }
         }
     }
 
-    fun startLiveLocationUpdates(centerCamera: Boolean = true) {
+    fun startLiveLocationUpdates(centerCamera: Boolean = true, forcePickup: Boolean = false) {
         val hasFine = ContextCompat.checkSelfPermission(
             context, Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
@@ -233,18 +236,23 @@ fun RideFareScreen() {
         ) == PackageManager.PERMISSION_GRANTED
 
         if (!hasFine && !hasCoarse) {
-            statusText = "Location permission needed • Tap map to pick points"
+            statusText = "Location permission needed • Tap map to set Pickup & Drop"
             return
         }
 
-        // 1. Immediate last known fix
         fusedClient.lastLocation.addOnSuccessListener { loc ->
             if (loc != null) {
                 val pt = GeoPoint(loc.latitude, loc.longitude)
                 currentLocation = pt
-                if (pickup == null) {
+                if (pickup == null || forcePickup) {
                     pickup = pt
-                    statusText = "Tap anywhere on map to set Drop location"
+                    activePinTarget = "DROP"
+                    val d = drop
+                    if (d != null) {
+                        calculateRouteBetween(pt, d)
+                    } else {
+                        statusText = "Pickup set to your GPS • Tap map for Drop"
+                    }
                 }
                 if (centerCamera) {
                     mapRef?.controller?.animateTo(pt)
@@ -253,7 +261,6 @@ fun RideFareScreen() {
             }
         }
 
-        // 2. Active high-accuracy GPS update
         val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 4000L)
             .setMinUpdateDistanceMeters(5f)
             .setMaxUpdates(3)
@@ -265,11 +272,19 @@ fun RideFareScreen() {
                 val pt = GeoPoint(loc.latitude, loc.longitude)
                 val wasUnset = pickup == null
                 currentLocation = pt
-                if (wasUnset) {
+                if (wasUnset || forcePickup) {
                     pickup = pt
-                    statusText = "Tap anywhere on map to set Drop location"
-                    mapRef?.controller?.animateTo(pt)
-                    mapRef?.controller?.setZoom(16.0)
+                    activePinTarget = "DROP"
+                    val d = drop
+                    if (d != null) {
+                        calculateRouteBetween(pt, d)
+                    } else {
+                        statusText = "Pickup set to your GPS • Tap map for Drop"
+                    }
+                    if (centerCamera) {
+                        mapRef?.controller?.animateTo(pt)
+                        mapRef?.controller?.setZoom(16.0)
+                    }
                 }
             }
         }, Looper.getMainLooper())
@@ -323,32 +338,40 @@ fun RideFareScreen() {
     )
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // FULL-SCREEN INTERACTIVE MAP
+        // FULL-SCREEN INTERACTIVE MAP (MAPNIK, no API key required)
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 MapView(ctx).apply {
                     mapRef = this
-                    setTileSource(VoyagerTileSource)
+                    setTileSource(TileSourceFactory.MAPNIK)
                     setMultiTouchControls(true)
                     zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
                     controller.setZoom(15.0)
-                    controller.setCenter(GeoPoint(22.7196, 75.8577)) // Indore default fallback
+                    controller.setCenter(GeoPoint(22.7196, 75.8577))
 
                     overlays.add(MapEventsOverlay(object : MapEventsReceiver {
                         override fun singleTapConfirmedHelper(p: GeoPoint): Boolean {
+                            manualKm = ""
                             if (pickup == null || activePinTarget == "PICKUP") {
                                 pickup = p
                                 activePinTarget = "DROP"
-                                val currentDrop = drop
-                                if (currentDrop != null) {
-                                    calculateRouteBetween(p, currentDrop)
+                                val d = drop
+                                if (d != null) {
+                                    calculateRouteBetween(p, d)
                                 } else {
                                     statusText = "Pickup updated • Now tap Drop location"
                                 }
                             } else {
                                 drop = p
-                                calculateRouteBetween(pickup!!, p)
+                                val start = pickup ?: currentLocation
+                                if (start != null) {
+                                    pickup = start
+                                    calculateRouteBetween(start, p)
+                                } else {
+                                    activePinTarget = "PICKUP"
+                                    statusText = "Drop set • Now tap Pickup location"
+                                }
                             }
                             return true
                         }
@@ -360,7 +383,6 @@ fun RideFareScreen() {
             update = { map ->
                 map.overlays.removeAll { it is Marker || it is Polyline }
 
-                // Route line with dark casing + emerald/obsidian core
                 if (routePoints.size >= 2) {
                     val casing = Polyline().apply {
                         setPoints(routePoints)
@@ -378,7 +400,6 @@ fun RideFareScreen() {
                     map.overlays.add(innerLine)
                 }
 
-                // Live GPS blue pulse dot (if different from pickup)
                 currentLocation?.let { gps ->
                     map.overlays.add(Marker(map).apply {
                         position = gps
@@ -388,7 +409,6 @@ fun RideFareScreen() {
                     })
                 }
 
-                // Pickup Marker (Emerald)
                 pickup?.let { p ->
                     map.overlays.add(Marker(map).apply {
                         position = p
@@ -398,7 +418,6 @@ fun RideFareScreen() {
                     })
                 }
 
-                // Drop Marker (Coral Red)
                 drop?.let { d ->
                     map.overlays.add(Marker(map).apply {
                         position = d
@@ -427,7 +446,6 @@ fun RideFareScreen() {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
-                    // Header brand strip
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -457,17 +475,11 @@ fun RideFareScreen() {
                             )
                         }
 
-                        // Live GPS pill button
                         Surface(
                             shape = CircleShape,
                             color = PickupEmerald.copy(alpha = 0.12f),
                             modifier = Modifier.clickable {
-                                startLiveLocationUpdates(centerCamera = true)
-                                currentLocation?.let {
-                                    pickup = it
-                                    activePinTarget = "DROP"
-                                    drop?.let { d -> calculateRouteBetween(it, d) }
-                                }
+                                startLiveLocationUpdates(centerCamera = true, forcePickup = true)
                             }
                         ) {
                             Row(
@@ -493,7 +505,6 @@ fun RideFareScreen() {
 
                     Spacer(Modifier.height(12.dp))
 
-                    // Pickup Row
                     LocationFieldRow(
                         label = "PICKUP",
                         value = when {
@@ -510,7 +521,6 @@ fun RideFareScreen() {
                         }
                     )
 
-                    // Connector line
                     Box(
                         modifier = Modifier
                             .padding(start = 11.dp, top = 2.dp, bottom = 2.dp)
@@ -519,7 +529,6 @@ fun RideFareScreen() {
                             .background(BorderSubtle)
                     )
 
-                    // Drop Row
                     LocationFieldRow(
                         label = "DROP",
                         value = drop?.shortCoords() ?: "Tap anywhere on map for destination",
@@ -533,7 +542,6 @@ fun RideFareScreen() {
                 }
             }
 
-            // Floating Status / Distance Pill below top card
             Spacer(Modifier.height(8.dp))
             Surface(
                 shape = CircleShape,
@@ -562,7 +570,7 @@ fun RideFareScreen() {
             }
         }
 
-        // FLOATING RE-CENTER GPS BUTTON ABOVE BOTTOM SHEET
+        // FLOATING RE-CENTER GPS BUTTON + BOTTOM FARE SHEET
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -575,7 +583,7 @@ fun RideFareScreen() {
                 horizontalArrangement = Arrangement.End
             ) {
                 FloatingActionButton(
-                    onClick = { startLiveLocationUpdates(centerCamera = true) },
+                    onClick = { startLiveLocationUpdates(centerCamera = true, forcePickup = false) },
                     containerColor = SurfaceCard,
                     contentColor = BrandObsidian,
                     shape = CircleShape,
@@ -585,7 +593,6 @@ fun RideFareScreen() {
                 }
             }
 
-            // BOTTOM UBER/OLA STYLE FARE SHEET
             Surface(
                 shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
                 color = SurfaceCard,
@@ -597,7 +604,6 @@ fun RideFareScreen() {
                         .padding(horizontal = 18.dp, vertical = 14.dp)
                         .fillMaxWidth()
                 ) {
-                    // Drag handle pill
                     Box(
                         modifier = Modifier
                             .align(Alignment.CenterHorizontally)
@@ -609,7 +615,6 @@ fun RideFareScreen() {
 
                     Spacer(Modifier.height(12.dp))
 
-                    // Vehicle Ride Tier Card (Bike Moto)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -680,7 +685,6 @@ fun RideFareScreen() {
 
                     Spacer(Modifier.height(10.dp))
 
-                    // Compact Fare Breakdown Strip
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -693,7 +697,6 @@ fun RideFareScreen() {
                         if (fare.surge > 0) FareChip("Surge", fare.surge.rupee())
                     }
 
-                    // Expandable Manual Km / Surge / Night Options
                     TextButton(
                         onClick = { showExtras = !showExtras },
                         contentPadding = PaddingValues(0.dp),
@@ -721,7 +724,7 @@ fun RideFareScreen() {
                             OutlinedTextField(
                                 value = manualKm,
                                 onValueChange = { manualKm = it },
-                                label = { Text("Manual km", fontSize = 12.sp) },
+                                label = { Text("Override km", fontSize = 12.sp) },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                 shape = RoundedCornerShape(12.dp),
@@ -756,7 +759,6 @@ fun RideFareScreen() {
 
                     Spacer(Modifier.height(8.dp))
 
-                    // Primary Uber/Ola-style Bottom Action Row
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxWidth()
@@ -773,8 +775,11 @@ fun RideFareScreen() {
 
                         Button(
                             onClick = {
-                                if (pickup != null && drop != null) {
-                                    calculateRouteBetween(pickup!!, drop!!)
+                                val start = pickup ?: currentLocation
+                                val end = drop
+                                if (start != null && end != null) {
+                                    manualKm = ""
+                                    calculateRouteBetween(start, end)
                                 } else {
                                     statusText = "Tap on the map to select your Drop point"
                                 }
@@ -786,7 +791,7 @@ fun RideFareScreen() {
                                 .weight(0.65f)
                         ) {
                             Text(
-                                text = if (drop != null) "Confirm Ride • ${fare.total.rupee()}" else "Select Drop on Map",
+                                text = if (drop != null) "Recalculate • ${fare.total.rupee()}" else "Select Drop on Map",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp,
                                 color = Color.White
